@@ -1,0 +1,16 @@
+[package]
+name = "flexispot"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.71"
+description = "Hardware-independent LoctekMotion / FlexiSpot desk bus protocol and keypad emulation"
+license = "MIT"
+repository = "https://github.com/ManuelMuehlberger/flexispot-rs"
+readme = "README.md"
+keywords = ["flexispot", "loctek", "standing-desk", "no-std", "embedded"]
+categories = ["embedded", "no-std", "hardware-support"]
+
+[dependencies]
+log = { version = "0.4", default-features = false }
+
+[dev-dependencies]
