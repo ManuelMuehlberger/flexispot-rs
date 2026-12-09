@@ -64,7 +64,8 @@ pub struct Config {
     /// Some boxes (reportedly the E7 Pro) need it.
     pub wake_when_asleep: bool,
     /// [`Command::MoveTo`]: release the button this far before the target,
-    /// because the desk keeps going after release. Measured: ~10 mm.
+    /// because the desk keeps going after release. Measured on an E7: it
+    /// coasts less going up (~6 mm) than down (~7.5 mm).
     pub lead_up_mm: u16,
     /// Like `lead_up_mm`, when moving down.
     pub lead_down_mm: u16,
@@ -99,8 +100,8 @@ impl Default for Config {
             wake_high_ms: 1100,
             wake_cooldown_ms: 10_000,
             wake_when_asleep: false,
-            lead_up_mm: 10,
-            lead_down_mm: 10,
+            lead_up_mm: 7,
+            lead_down_mm: 8,
             tolerance_mm: 5,
             move_timeout_ms: 45_000,
             stall_timeout_ms: 2_000,
@@ -150,6 +151,7 @@ pub enum Command {
 
 /// Why [`Desk::command`] refused a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Rejected {
     /// Preset slots are 1–4.
     InvalidSlot,
@@ -168,6 +170,7 @@ pub enum Rejected {
 
 /// What the controller is doing, for display and the web UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum State {
     /// Not pressing anything. The desk may still be moving (see [`Status::moving`]).
     Idle,
@@ -187,9 +190,16 @@ pub enum State {
 
 /// Outcome of the last [`Command::MoveTo`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MoveResult {
     /// The height asked for.
     pub target: Height,
+    /// The height when the move started (after re-planning, if it started
+    /// from an estimate; see [`Desk::assume_height`]).
+    pub start: Height,
+    /// The height when the button was let go. `None` if the move was aborted
+    /// before that, or if no movement was needed.
+    pub released: Option<Height>,
     /// The height the desk ended at.
     pub reached: Height,
     /// `false` if the move was aborted (timeout, stall, fault, stop).
@@ -197,14 +207,25 @@ pub struct MoveResult {
 }
 
 impl MoveResult {
-    /// `reached - target`: positive means it overshot upwards.
+    /// `reached - target`: positive means it ended above the target.
     pub fn error_mm(&self) -> i32 {
         self.reached.diff(self.target)
+    }
+
+    /// How far the desk travelled after the button was let go.
+    pub fn coast_mm(&self) -> Option<u32> {
+        self.released.map(|r| self.reached.diff(r).unsigned_abs())
+    }
+
+    /// Distance travelled from start to end.
+    pub fn distance_mm(&self) -> u32 {
+        self.reached.diff(self.start).unsigned_abs()
     }
 }
 
 /// Bus counters since start. They wrap around instead of overflowing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Stats {
     /// Valid frames received.
     pub frames: u32,
@@ -224,11 +245,15 @@ pub struct Stats {
 
 /// Snapshot for display and web UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Status {
     /// What the controller is doing.
     pub state: State,
-    /// The last height the display showed, if any since start.
+    /// The last height the display showed, if any since start, or the
+    /// estimate given to [`Desk::assume_height`].
     pub height: Option<Height>,
+    /// `height` is only an estimate: the display has not shown a height yet.
+    pub height_estimated: bool,
     /// The desk reported a different height within `motion_idle_ms`.
     pub moving: bool,
     /// The fault the display shows, until a height is shown again.
@@ -316,11 +341,22 @@ enum Mode {
         since: Millis,
         progress_at: Millis,
         best: Height,
+        /// Planned from an estimated height: re-plan on the first real one.
+        estimated: bool,
     },
     Settling {
         since: Millis,
-        target: Option<Height>,
+        /// The move to record once the desk is at rest.
+        finish: Option<Track>,
     },
+}
+
+/// A [`Command::MoveTo`] in progress, for its [`MoveResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Track {
+    target: Height,
+    start: Height,
+    released: Option<Height>,
 }
 
 /// The keypad emulator and desk state machine. See the [module docs](self).
@@ -335,6 +371,7 @@ pub struct Desk {
     now: Millis,
     mode: Mode,
     height: Option<Height>,
+    height_estimated: bool,
     height_at: Millis,
     height_changed_at: Option<Millis>,
     motion: Option<Direction>,
@@ -354,6 +391,7 @@ impl Desk {
             now: 0,
             mode: Mode::Idle,
             height: None,
+            height_estimated: false,
             height_at: 0,
             height_changed_at: None,
             motion: None,
@@ -369,6 +407,25 @@ impl Desk {
     /// The configuration this desk was created with.
     pub fn config(&self) -> &Config {
         &self.cfg
+    }
+
+    /// Replace the configuration, e.g. after the user changed a setting.
+    /// Takes effect immediately, also for a move in progress.
+    pub fn set_config(&mut self, cfg: Config) {
+        self.cfg = cfg;
+    }
+
+    /// Seed the height before the display has shown one, e.g. with the last
+    /// height saved before a reboot. Ignored once a real height was seen.
+    ///
+    /// [`Status::height_estimated`] stays `true` until the display shows a
+    /// height. A [`Command::MoveTo`] started from an estimate re-plans its
+    /// direction on the first real height report.
+    pub fn assume_height(&mut self, height: Height) {
+        if self.height.is_none() || self.height_estimated {
+            self.height = Some(height);
+            self.height_estimated = true;
+        }
     }
 
     /// Record `now` and return the latest time seen, so time never runs backwards.
@@ -516,6 +573,7 @@ impl Desk {
             }
             Mode::MoveTo {
                 target,
+                start,
                 since,
                 progress_at,
                 ..
@@ -533,20 +591,27 @@ impl Desk {
                 };
                 if let Some(why) = why {
                     log::warn!("desk: move to {target:?} aborted: {why}");
-                    self.finish_move(target, false);
+                    self.finish_move(
+                        Track {
+                            target,
+                            start,
+                            released: None,
+                        },
+                        false,
+                    );
                     self.set_mode(Mode::Settling {
                         since: now,
-                        target: None,
+                        finish: None,
                     });
                 }
             }
-            Mode::Settling { since, target } => {
+            Mode::Settling { since, finish } => {
                 let rest = !self.is_moving(now) && elapsed(now, since) >= cfg.motion_idle_ms as u64;
                 // Never wait forever, e.g. if height reports stopped.
                 let give_up = elapsed(now, since) > SETTLE_GIVE_UP_MS;
                 if rest || give_up {
-                    if let Some(target) = target {
-                        self.finish_move(target, true);
+                    if let Some(track) = finish {
+                        self.finish_move(track, true);
                     }
                     self.set_mode(Mode::Idle);
                 }
@@ -563,6 +628,7 @@ impl Desk {
         Status {
             state: self.state(),
             height: self.height,
+            height_estimated: self.height_estimated,
             moving: self.is_moving(now),
             fault: self.fault,
             display: self.display,
@@ -670,8 +736,15 @@ impl Desk {
         match cmd {
             Command::Hold(dir) => {
                 let lease_until = now + cfg.hold_lease_ms as u64;
-                if let Mode::MoveTo { target, .. } = self.mode {
-                    self.finish_move(target, false);
+                if let Mode::MoveTo { target, start, .. } = self.mode {
+                    self.finish_move(
+                        Track {
+                            target,
+                            start,
+                            released: None,
+                        },
+                        false,
+                    );
                 }
                 match &mut self.mode {
                     Mode::Holding { dir: d, lease_until: l } if *d == dir => *l = lease_until,
@@ -704,6 +777,8 @@ impl Desk {
                 if delta.unsigned_abs() <= cfg.tolerance_mm as u32 {
                     self.last_move = Some(MoveResult {
                         target,
+                        start,
+                        released: None,
                         reached: start,
                         completed: true,
                     });
@@ -719,6 +794,7 @@ impl Desk {
                     // Pretend fresh height/progress: reports resume once the desk moves.
                     progress_at: now,
                     best: start,
+                    estimated: self.height_estimated,
                 });
                 self.height_at = now;
             }
@@ -746,11 +822,18 @@ impl Desk {
                     self.set_mode(Mode::Idle);
                 }
             }
-            Mode::MoveTo { target, .. } => {
-                self.finish_move(target, false);
+            Mode::MoveTo { target, start, .. } => {
+                self.finish_move(
+                    Track {
+                        target,
+                        start,
+                        released: None,
+                    },
+                    false,
+                );
                 self.set_mode(Mode::Settling {
                     since: now,
-                    target: None,
+                    finish: None,
                 });
             }
             Mode::Idle | Mode::Settling { .. } => {}
@@ -776,7 +859,7 @@ impl Desk {
                     }
                     AfterScript::Settle => self.set_mode(Mode::Settling {
                         since: now,
-                        target: None,
+                        finish: None,
                     }),
                 }
                 Buttons::NONE
@@ -792,7 +875,10 @@ impl Desk {
                 if let Some(f) = self.fault.take() {
                     log::info!("desk: fault {f:?} cleared");
                 }
-                if let Some(prev) = self.height {
+                // The jump from an estimate to the first real height is not motion.
+                let prev = if self.height_estimated { None } else { self.height };
+                self.height_estimated = false;
+                if let Some(prev) = prev {
                     if prev != h {
                         self.motion = Some(if h > prev { Direction::Up } else { Direction::Down });
                         self.height_changed_at = Some(now);
@@ -810,8 +896,15 @@ impl Desk {
                     self.fault = Some(fault);
                     // Abort automation. A hold stays: holding DOWN is how ASR is reset.
                     match self.mode {
-                        Mode::MoveTo { target, .. } => {
-                            self.finish_move(target, false);
+                        Mode::MoveTo { target, start, .. } => {
+                            self.finish_move(
+                                Track {
+                                    target,
+                                    start,
+                                    released: None,
+                                },
+                                false,
+                            );
                             self.set_mode(Mode::Idle);
                         }
                         Mode::Script { .. } | Mode::WatchPreset { .. } => self.set_mode(Mode::Idle),
@@ -831,11 +924,33 @@ impl Desk {
             start,
             progress_at,
             best,
+            estimated,
             ..
         } = &mut self.mode
         else {
             return;
         };
+        if *estimated {
+            // Planned from a guess; now we know where the desk really is.
+            *estimated = false;
+            *start = h;
+            *best = h;
+            *progress_at = now;
+            let delta = target.diff(h);
+            if delta.unsigned_abs() <= cfg.tolerance_mm as u32 {
+                let track = Track {
+                    target: *target,
+                    start: h,
+                    released: Some(h),
+                };
+                self.set_mode(Mode::Settling {
+                    since: now,
+                    finish: Some(track),
+                });
+                return;
+            }
+            *dir = if delta > 0 { Direction::Up } else { Direction::Down };
+        }
         let (remaining, gained, wrong_way) = match dir {
             Direction::Up => (target.diff(h), h > *best, start.diff(h) > 10),
             Direction::Down => (h.diff(*target), h < *best, h.diff(*start) > 10),
@@ -844,30 +959,49 @@ impl Desk {
             *best = h;
             *progress_at = now;
         }
-        let target = *target;
+        let (target, start) = (*target, *start);
         let lead = match dir {
             Direction::Up => cfg.lead_up_mm,
             Direction::Down => cfg.lead_down_mm,
         } as i32;
         if wrong_way {
             log::warn!("desk: move to {target:?} aborted: moving the wrong way");
-            self.finish_move(target, false);
+            self.finish_move(
+                Track {
+                    target,
+                    start,
+                    released: None,
+                },
+                false,
+            );
             self.set_mode(Mode::Settling {
                 since: now,
-                target: None,
+                finish: None,
             });
         } else if remaining <= lead {
+            let track = Track {
+                target,
+                start,
+                released: Some(h),
+            };
             self.set_mode(Mode::Settling {
                 since: now,
-                target: Some(target),
+                finish: Some(track),
             });
         }
     }
 
-    fn finish_move(&mut self, target: Height, completed: bool) {
+    fn finish_move(&mut self, track: Track, completed: bool) {
+        let Track {
+            target,
+            start,
+            released,
+        } = track;
         let reached = self.height.unwrap_or(target);
         let result = MoveResult {
             target,
+            start,
+            released,
             reached,
             completed,
         };
@@ -951,12 +1085,28 @@ mod tests {
 
     impl Sim {
         fn new() -> Sim {
+            Sim::with(Config::default())
+        }
+
+        /// Polls arriving and the desk known to be at 80.0 cm.
+        fn with(cfg: Config) -> Sim {
+            let mut s = Sim {
+                desk: Desk::new(cfg),
+                now: 1_000,
+                replies: vec![],
+            };
+            s.cycle(Some(800));
+            s
+        }
+
+        /// Polls arriving but the display blank, as after a reboot.
+        fn blank() -> Sim {
             let mut s = Sim {
                 desk: Desk::new(Config::default()),
                 now: 1_000,
                 replies: vec![],
             };
-            s.cycle(Some(800));
+            s.cycle(None);
             s
         }
 
@@ -1070,9 +1220,10 @@ mod tests {
             mm += 1;
             assert!(mm < 1000, "never released");
         }
-        // Released 10 mm early; desk coasts 10 mm.
-        assert_eq!(mm, 890);
-        for _ in 0..10 {
+        // Released `lead_up_mm` early; the desk coasts exactly that far.
+        let lead = s.desk.config().lead_up_mm;
+        assert_eq!(mm, 900 - lead);
+        for _ in 0..lead {
             mm += 1;
             assert_eq!(s.cycle(Some(mm)), Buttons::NONE);
         }
@@ -1083,6 +1234,10 @@ mod tests {
         let r = s.desk.status(s.now).last_move.unwrap();
         assert!(r.completed);
         assert_eq!(r.error_mm(), 0);
+        assert_eq!(r.start, Height::from_mm(800));
+        assert_eq!(r.released, Some(Height::from_mm(900 - lead)));
+        assert_eq!(r.coast_mm(), Some(lead as u32));
+        assert_eq!(r.distance_mm(), 100);
     }
 
     #[test]
@@ -1306,5 +1461,118 @@ mod tests {
         s.desk.handle_frame_error(FrameError::BadCrc);
         assert_eq!(s.desk.status(s.now).stats.polls, 0);
         assert_eq!(s.desk.status(s.now).stats.crc_errors, 0);
+    }
+
+    // ── assume_height, set_config, MoveResult details ──────────────────────
+
+    #[test]
+    fn assumed_height_is_ignored_once_a_real_height_was_seen() {
+        let mut s = Sim::new(); // display showed 80.0
+        s.desk.assume_height(Height::from_mm(700));
+        let st = s.desk.status(s.now);
+        assert_eq!(st.height, Some(Height::from_mm(800)));
+        assert!(!st.height_estimated);
+    }
+
+    #[test]
+    fn assumed_height_can_be_replaced_until_confirmed() {
+        let mut s = Sim::blank();
+        s.desk.assume_height(Height::from_mm(700));
+        s.desk.assume_height(Height::from_mm(710));
+        let st = s.desk.status(s.now);
+        assert_eq!(st.height, Some(Height::from_mm(710)));
+        assert!(st.height_estimated);
+    }
+
+    #[test]
+    fn jump_from_estimate_to_real_height_is_not_motion() {
+        let mut s = Sim::blank();
+        s.desk.assume_height(Height::from_mm(700));
+        s.cycle(Some(800));
+        let st = s.desk.status(s.now);
+        assert_eq!(st.height, Some(Height::from_mm(800)));
+        assert!(!st.height_estimated);
+        assert!(!st.moving, "the correction must not look like movement");
+        // So the WAKE line is not refused as "desk moving".
+        assert_eq!(s.cmd(Command::Wake), Ok(()));
+    }
+
+    #[test]
+    fn move_to_from_estimate_already_at_target_stops_at_once() {
+        let mut s = Sim::blank();
+        s.desk.assume_height(Height::from_mm(700)); // wrong: really 800
+        s.cmd(Command::MoveTo(Height::from_mm(802))).unwrap();
+        // Planned from 700: presses UP until the first real height arrives.
+        assert_eq!(s.cycle(None), Buttons::UP);
+        // The display wakes showing 80.0: within tolerance of 80.2.
+        assert_eq!(s.cycle(Some(800)), Buttons::NONE);
+        for _ in 0..40 {
+            s.cycle(Some(800));
+        }
+        assert_eq!(s.desk.state(), State::Idle);
+        let r = s.desk.status(s.now).last_move.unwrap();
+        assert!(r.completed);
+        assert_eq!(
+            r.start,
+            Height::from_mm(800),
+            "start is the real height, not the estimate"
+        );
+        assert_eq!(r.released, Some(Height::from_mm(800)));
+        assert_eq!(r.error_mm(), -2);
+    }
+
+    #[test]
+    fn move_to_from_estimate_reverses_direction() {
+        let mut s = Sim::blank();
+        s.desk.assume_height(Height::from_mm(700)); // wrong: really 800
+        s.cmd(Command::MoveTo(Height::from_mm(750))).unwrap();
+        assert_eq!(s.cycle(None), Buttons::UP, "planned up from the estimate");
+        assert_eq!(
+            s.cycle(Some(800)),
+            Buttons::DOWN,
+            "re-planned down from the real height"
+        );
+        assert_eq!(s.desk.state(), State::MovingTo(Height::from_mm(750)));
+    }
+
+    #[test]
+    fn set_config_applies_to_a_move_in_progress() {
+        let mut s = Sim::new();
+        s.cmd(Command::MoveTo(Height::from_mm(900))).unwrap();
+        let mut mm = 800;
+        for _ in 0..20 {
+            mm += 1;
+            assert_eq!(s.cycle(Some(mm)), Buttons::UP);
+        }
+        // Lead raised to 50 mm mid-move: release at 850.
+        let cfg = Config {
+            lead_up_mm: 50,
+            ..*s.desk.config()
+        };
+        s.desk.set_config(cfg);
+        while s.cycle(Some(mm)) == Buttons::UP {
+            mm += 1;
+            assert!(mm < 900, "new lead ignored");
+        }
+        assert_eq!(mm, 850);
+    }
+
+    #[test]
+    fn aborted_and_trivial_moves_report_no_release() {
+        let mut s = Sim::new();
+        // Already there: nothing to do.
+        s.cmd(Command::MoveTo(Height::from_mm(803))).unwrap();
+        let r = s.desk.status(s.now).last_move.unwrap();
+        assert!(r.completed);
+        assert_eq!((r.released, r.distance_mm(), r.coast_mm()), (None, 0, None));
+        // Stopped after the first height report.
+        s.cmd(Command::MoveTo(Height::from_mm(900))).unwrap();
+        s.cycle(Some(810));
+        s.cmd(Command::Stop).unwrap();
+        let r = s.desk.status(s.now).last_move.unwrap();
+        assert!(!r.completed);
+        assert_eq!(r.start, Height::from_mm(800));
+        assert_eq!((r.released, r.coast_mm()), (None, None));
+        assert_eq!(r.reached, Height::from_mm(810));
     }
 }

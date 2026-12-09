@@ -44,7 +44,7 @@ only ever replies.
 
 ```toml
 [dependencies]
-flexispot = "0.1"
+flexispot = "0.2"
 ```
 
 Wire the bus UART at **9600 8N1** and drive one loop like this (pseudo-HAL):
@@ -89,6 +89,12 @@ multitasking system, run step 1 in its own high-priority task. `Desk` is plain
 data, so it can sit behind a mutex. Timestamps from different threads don't
 have to be ordered.
 
+After a reboot the display is usually asleep, so the height is unknown until
+the desk moves. If you saved the last height, pass it to
+`desk.assume_height(h)`. `status.height_estimated` stays `true` until the
+display confirms it, and a `MoveTo` started from the estimate re-plans as
+soon as the real height shows up.
+
 `cargo run --example replay` feeds the real capture in
 `tests/fixtures/` through the library and prints what it does.
 
@@ -104,9 +110,10 @@ have to be ordered.
 | `MoveTo(height)` | Hold UP/DOWN and release early to allow for coasting. Aborts on stall, wrong direction, missing height reports, or a 45 s timeout. |
 | `Wake` | Pulse the WAKE line (needed when the box is asleep and not polling). |
 
-`MoveTo` releases the button `lead_up_mm` / `lead_down_mm` (default 10 mm)
-before the target, because the desk coasts about 1 cm after release. Check
-`status.last_move.error_mm()` and adjust for your desk.
+`MoveTo` releases the button `lead_up_mm` / `lead_down_mm` (default 7 / 8 mm)
+before the target, because the desk coasts after release: on an E7 about
+6 mm going up and 7.5 mm going down. Check `status.last_move` (`error_mm()`,
+`coast_mm()`) and adjust for your desk.
 
 ### Safety
 
@@ -119,6 +126,49 @@ before the target, because the desk coasts about 1 cm after release. Check
   a brake and triggers ASR.
 * It never panics on bad input. The parser resynchronises after noise and
   stray start bytes.
+
+## Testing without a desk
+
+With the `sim` feature, `flexispot::sim` provides a simulated control box:
+polls, a motor with start-up delay and coast, presets, M + preset storing,
+display sleep, fault codes, the WAKE line and optional line noise. `Bench`
+wires it to a `Desk` byte by byte through the real parser:
+
+```rust
+use flexispot::sim::{Bench, BoxConfig};
+use flexispot::{Command, Config, Height};
+
+let mut bench = Bench::new(Config::default(), BoxConfig::default(), Height::from_mm(720));
+bench.desk.assume_height(Height::from_mm(720));
+bench.command(Command::MoveTo(Height::from_mm(900))).unwrap();
+bench.run_for(10_000);
+assert!(bench.desk.status(bench.now()).last_move.unwrap().completed);
+```
+
+```toml
+[dev-dependencies]
+flexispot = { version = "0.2", features = ["sim"] }
+```
+
+The defaults match an E7 as measured (speed ~35 mm/s, coast ~6 mm up and
+~7.5 mm down). To test that your code does not depend on those numbers,
+`BoxConfig` can add jitter to coast, speed and start delay, report heights
+less often or late, change the poll interval, and `Bench::set_noise` corrupts
+bytes. Everything random comes from a seed, so a failure can be replayed:
+
+```rust
+let rough = BoxConfig {
+    coast_jitter_mm: 3.0,
+    speed_jitter: 0.15,
+    display_every: 3,     // a height report every third cycle
+    display_lag_ms: 100,  // showing where the desk was 100 ms ago
+    seed: 42,
+    ..BoxConfig::default()
+};
+```
+
+For example, late height reports make `MoveTo` overshoot by roughly the
+distance travelled during the lag; the simulator makes that measurable.
 
 ## Wiring
 

@@ -34,6 +34,8 @@ pub mod desk;
 pub mod display;
 pub mod fault;
 pub mod frame;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
 
 pub use buttons::Buttons;
 pub use desk::{Command, Config, Desk, Direction, MoveResult, Rejected, State, Stats, Status};

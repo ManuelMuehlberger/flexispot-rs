@@ -16,8 +16,8 @@ jobs:
         with:
           components: clippy, rustfmt
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo test --all-features
       - run: cargo run --example replay
 
   no-std:
@@ -27,7 +27,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: thumbv6m-none-eabi
-      - run: cargo build --target thumbv6m-none-eabi
+      - run: cargo build --target thumbv6m-none-eabi --all-features
 
   msrv:
     runs-on: ubuntu-latest
@@ -35,4 +35,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.71
       # Cargo.lock uses a newer format than Cargo 1.71 reads.
-      - run: rm Cargo.lock && cargo test
+      - run: rm Cargo.lock && cargo test --all-features

@@ -1,6 +1,6 @@
 [package]
 name = "flexispot"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.71"
 description = "Hardware-independent LoctekMotion / FlexiSpot desk bus protocol and keypad emulation"
@@ -12,5 +12,12 @@ categories = ["embedded", "no-std", "hardware-support"]
 
 [dependencies]
 log = { version = "0.4", default-features = false }
+
+[features]
+## A simulated control box for tests (`flexispot::sim`).
+sim = []
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dev-dependencies]
