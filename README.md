@@ -1,5 +1,9 @@
 # flexispot-rs
 
+[![crates.io](https://img.shields.io/crates/v/flexispot.svg)](https://crates.io/crates/flexispot)
+[![docs.rs](https://docs.rs/flexispot/badge.svg)](https://docs.rs/flexispot)
+[![CI](https://github.com/ManuelMuehlberger/flexispot-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/ManuelMuehlberger/flexispot-rs/actions/workflows/ci.yml)
+
 A `no_std` Rust library for the keypad bus of FlexiSpot standing desks
 (LoctekMotion control boxes). It implements the protocol and a complete
 keypad emulator, so a microcontroller can replace or sit alongside the
@@ -40,7 +44,7 @@ only ever replies.
 
 ```toml
 [dependencies]
-flexispot = { git = "https://github.com/ManuelMuehlberger/flexispot-rs" }
+flexispot = "0.1"
 ```
 
 Wire the bus UART at **9600 8N1** and drive one loop like this (pseudo-HAL):
